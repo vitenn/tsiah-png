@@ -48,6 +48,7 @@ export LINE_CHANNEL_ACCESS_TOKEN="your_token";
 export LINE_CHANNEL_SECRET="your_secret";
 export GOOGLE_MAPS_API_KEY="your_google_maps_api_key";
 ```
+> Environment Variable File `token.env` can be created to place these commands for your convenience. 
 
 ### Step 4. Run the bot
 > If you have edited `rich_menu.json` or `rich_menu.png` , please run this command `./push_rich_menu` at first to ensure the rich menu up to date.
@@ -57,7 +58,7 @@ export GOOGLE_MAPS_API_KEY="your_google_maps_api_key";
 ```
 
 ---
-### Recommandation for `.gitignore`  
+### Recommendation for `.gitignore`  
 To keep your repository clean and avoid committing sensitive information, consider adding the following lines to your `.gitignore` file:
 
 ```# .gitignore
