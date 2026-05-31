@@ -51,7 +51,7 @@ export GOOGLE_MAPS_API_KEY="your_google_maps_api_key";
 > Environment Variable File `token.env` can be created to place these commands for your convenience. 
 
 ### Step 4. Run the bot
-> If you have edited `rich_menu.json` or `rich_menu.png` , please run this command `./push_rich_menu` at first to ensure the rich menu up to date.
+> If you have edited `rich_menu.json` or `rich_menu.png` , please run the command `./push_rich_menu` or `make menu` at first to ensure the rich menu up to date.
 
 ```sh
 ./tsiah-png
