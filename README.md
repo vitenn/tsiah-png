@@ -15,7 +15,7 @@ This feature is based on "Meal Radar". After organizing the list of nearby resta
 This feature is designed to help users make quick decisions when they are unsure about where to eat.
 
 ### 3. Tsiah-png Notifications (食飯通知)
-The bot will send notofications to users at 08:00, 12:30, and 19:30 to remind them to have a meal.  
+The bot will send notofications to users at **08:00**, **12:30**, and **19:30** to remind them to have a meal.  
 
 This feature is able to turn on/off by tapping the "通知設定" button in the rich menu.  
 
