@@ -57,7 +57,7 @@ export GOOGLE_MAPS_API_KEY="your_google_maps_api_key";
 ```
 
 ---
-### .gitignore Recommendations
+### Recommandation for `.gitignore`  
 To keep your repository clean and avoid committing sensitive information, consider adding the following lines to your `.gitignore` file:
 
 ```# .gitignore
