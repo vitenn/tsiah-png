@@ -57,6 +57,48 @@ export GOOGLE_MAPS_API_KEY="your_google_maps_api_key";
 ```
 
 ---
+### .gitignore Recommendations
+To keep your repository clean and avoid committing sensitive information, consider adding the following lines to your `.gitignore` file:
+
+```# .gitignore
+# Ensure the repository is clean 
+# and keep the gitignore file safe. 
+# 
+.gitignore
+.DS_Store
+
+# API token files
+#
+token.env
+*.env
+
+# Executable files
+#
+main
+engine
+tsiah-png
+
+# To check if the LINE Channel Secret is correct. 
+# The backend will write the received signature 
+# and request body into these two files. 
+#
+body.json
+body.sig
+
+# Store restaurant data, which may be updated frequently. 
+# 
+restaurant.txt
+*.txt
+
+# Record the click counts of restaurants, 
+# which will trigger a notification when reaching 30. 
+# 
+dine_counts.json    
+
+# Notifications preferences. 
+# 
+notify_prefs.json
+```
 
 ### Notes
 - The Go server calls `./engine` , which is a C++ executable file, with latitude and longitude to calculate nearby restaurants.

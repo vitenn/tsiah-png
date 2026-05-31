@@ -271,16 +271,70 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 		}
 	}
 
+	// 檢查狀態
+	state, ok := userStates.Load(userID)
+	isBuaPue := ok && state.(string) == "waiting_for_bua_pue_loc"
+
+	// 收到位置後，不管當初是什麼狀態，都清空它，避免卡住
+	userStates.Delete(userID)
+
 	// 🌟 5. 組合 Flex Carousel 傳送 (取代原本的純文字回覆)
 	var bubbles []*linebot.BubbleContainer
 	for i, r := range nearby {
-		if i >= 10 {
-			break // LINE Carousel 一次最多只能發送 10 張卡片
+		if i >= 9 { // 留一個位置給「刪除餐廳」卡片
+			break
 		}
 		bubbles = append(bubbles, createRestaurantBubble(userID, r))
 	}
 
-	if len(bubbles) > 0 {
+	if len(bubbles) > 0 && !isBuaPue {
+		// 加入「刪除餐廳」卡片
+		deleteBubble := &linebot.BubbleContainer{
+			Type: linebot.FlexContainerTypeBubble,
+			Body: &linebot.BoxComponent{
+				Type:   linebot.FlexComponentTypeBox,
+				Layout: linebot.FlexBoxLayoutTypeVertical,
+				Contents: []linebot.FlexComponent{
+					&linebot.TextComponent{
+						Type:   linebot.FlexComponentTypeText,
+						Text:   "看到不想吃的？",
+						Weight: linebot.FlexTextWeightTypeBold,
+						Size:   linebot.FlexTextSizeTypeLg,
+						Align:  linebot.FlexComponentAlignTypeCenter,
+					},
+					&linebot.TextComponent{
+						Type:   linebot.FlexComponentTypeText,
+						Text:   "點擊下方按鈕將其從資料庫中移除",
+						Size:   linebot.FlexTextSizeTypeSm,
+						Color:  "#666666",
+						Wrap:   true,
+						Align:  linebot.FlexComponentAlignTypeCenter,
+						Margin: linebot.FlexComponentMarginTypeMd,
+					},
+				},
+				JustifyContent: linebot.FlexComponentJustifyContentTypeCenter,
+				AlignItems:     linebot.FlexComponentAlignItemsTypeCenter,
+			},
+			Footer: &linebot.BoxComponent{
+				Type:    linebot.FlexComponentTypeBox,
+				Layout:  linebot.FlexBoxLayoutTypeVertical,
+				Spacing: linebot.FlexComponentSpacingTypeSm,
+				Contents: []linebot.FlexComponent{
+					&linebot.ButtonComponent{
+						Type:  linebot.FlexComponentTypeButton,
+						Style: linebot.FlexButtonStyleTypePrimary,
+						Color: "#db4437",
+						Action: &linebot.PostbackAction{
+							Label: "刪除餐廳",
+							Data:  "action=list_delete_restaurants",
+						},
+					},
+				},
+				Flex: linebot.IntPtr(0),
+			},
+		}
+		bubbles = append(bubbles, deleteBubble)
+
 		// 建立 Flex Carousel
 		carousel := &linebot.CarouselContainer{
 			Type:     linebot.FlexContainerTypeCarousel,
@@ -296,13 +350,6 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 			log.Println("✨ [食肆雷達] 成功發送精美 Flex Carousel！")
 		}
 	}
-
-	// 檢查狀態
-	state, ok := userStates.Load(userID)
-	isBuaPue := ok && state.(string) == "waiting_for_bua_pue_loc"
-
-	// 收到位置後，不管當初是什麼狀態，都清空它，避免卡住
-	userStates.Delete(userID)
 
 	if len(nearby) == 0 {
 		if isBuaPue {
@@ -755,6 +802,36 @@ func updateKeywordInDatabase(resName, keyword string) error {
 	return os.WriteFile(dbPath, []byte(output), 0644)
 }
 
+func deleteRestaurantFromDatabase(resName string) error {
+	input, err := os.ReadFile(dbPath)
+	if err != nil {
+		return err
+	}
+
+	lines := strings.Split(string(input), "\n")
+	var newLines []string
+	found := false
+
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) > 0 && parts[0] == resName {
+			found = true
+			continue // 略過這行（也就是刪除）
+		}
+		newLines = append(newLines, line)
+	}
+
+	if !found {
+		return fmt.Errorf("找不到餐廳: %s", resName)
+	}
+
+	output := strings.Join(newLines, "\n") + "\n"
+	return os.WriteFile(dbPath, []byte(output), 0644)
+}
+
 func createRestaurantBubble(userID string, res Restaurant) *linebot.BubbleContainer {
 	// 1. 動態生成 5 顆星星
 	var stars []linebot.FlexComponent
@@ -885,6 +962,123 @@ func createRestaurantBubble(userID string, res Restaurant) *linebot.BubbleContai
 }
 
 func handlePostback(ctx context.Context, replyToken, userID, data string) {
+	if data == "action=list_delete_restaurants" {
+		v, ok := sessions.Load(userID)
+		if !ok {
+			_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("找不到你剛才搜尋的餐廳清單，請重新傳送位置！")).Do()
+			return
+		}
+		nearby, ok := v.([]Restaurant)
+		if !ok || len(nearby) == 0 {
+			_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("找不到你剛才搜尋的餐廳清單，請重新傳送位置！")).Do()
+			return
+		}
+
+		var buttons []linebot.FlexComponent
+		for i, r := range nearby {
+			if i >= 9 { // 配合前面只顯示 9 間
+				break
+			}
+			label := r.Name
+			if len([]rune(label)) > 20 {
+				label = string([]rune(label)[:19]) + "…"
+			}
+			buttons = append(buttons, &linebot.ButtonComponent{
+				Type:   linebot.FlexComponentTypeButton,
+				Style:  linebot.FlexButtonStyleTypeSecondary,
+				Margin: linebot.FlexComponentMarginTypeSm,
+				Action: &linebot.PostbackAction{
+					Label: label,
+					Data:  fmt.Sprintf("action=confirm_delete&resName=%s", url.QueryEscape(r.Name)),
+				},
+			})
+		}
+
+		bubble := &linebot.BubbleContainer{
+			Type: linebot.FlexContainerTypeBubble,
+			Body: &linebot.BoxComponent{
+				Type:   linebot.FlexComponentTypeBox,
+				Layout: linebot.FlexBoxLayoutTypeVertical,
+				Contents: []linebot.FlexComponent{
+					&linebot.TextComponent{
+						Type:   linebot.FlexComponentTypeText,
+						Text:   "請選擇要刪除的餐廳：",
+						Weight: linebot.FlexTextWeightTypeBold,
+					},
+				},
+			},
+			Footer: &linebot.BoxComponent{
+				Type:     linebot.FlexComponentTypeBox,
+				Layout:   linebot.FlexBoxLayoutTypeVertical,
+				Contents: buttons,
+			},
+		}
+
+		flexMsg := linebot.NewFlexMessage("請選擇要刪除的餐廳", bubble)
+		if _, err := bot.ReplyMessage(replyToken, flexMsg).Do(); err != nil {
+			log.Printf("發送清單失敗: %v", err)
+		}
+		return
+	}
+
+	if strings.HasPrefix(data, "action=confirm_delete") {
+		values, err := url.ParseQuery(data)
+		if err != nil {
+			return
+		}
+		resName := values.Get("resName")
+		if resName == "" {
+			return
+		}
+
+		replyMsg := fmt.Sprintf("確定要將「%s」從資料庫中刪除嗎？", resName)
+		reply := linebot.NewTextMessage(replyMsg)
+		reply.WithQuickReplies(linebot.NewQuickReplyItems(
+			linebot.NewQuickReplyButton(
+				"",
+				&linebot.PostbackAction{
+					Label: "是",
+					Data:  fmt.Sprintf("action=do_delete&resName=%s", url.QueryEscape(resName)),
+				},
+			),
+			linebot.NewQuickReplyButton(
+				"",
+				&linebot.PostbackAction{
+					Label: "否",
+					Data:  "action=cancel_delete",
+				},
+			),
+		))
+		_, _ = bot.ReplyMessage(replyToken, reply).Do()
+		return
+	}
+
+	if strings.HasPrefix(data, "action=do_delete") {
+		values, err := url.ParseQuery(data)
+		if err != nil {
+			return
+		}
+		resName := values.Get("resName")
+		if resName == "" {
+			return
+		}
+
+		err = deleteRestaurantFromDatabase(resName)
+		if err != nil {
+			log.Printf("刪除餐廳失敗: %v", err)
+			_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("刪除失敗，請稍後再試。")).Do()
+			return
+		}
+
+		_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage(fmt.Sprintf("已成功將「%s」從資料庫中刪除！", resName))).Do()
+		return
+	}
+
+	if data == "action=cancel_delete" {
+		_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("了解，已取消刪除操作。")).Do()
+		return
+	}
+
 	if strings.HasPrefix(data, "action=ask_keyword") {
 		// 解析 resName
 		values, err := url.ParseQuery(data)
@@ -910,56 +1104,6 @@ func handlePostback(ctx context.Context, replyToken, userID, data string) {
 			),
 		))
 		_, _ = bot.ReplyMessage(replyToken, reply).Do()
-		return
-	}
-
-	if data == "action=cancel_keyword" {
-		userStates.Delete(userID)
-		_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("了解，不加入備註。")).Do()
-		return
-	}
-
-	if strings.HasPrefix(data, "action=toggle_notify") {
-		// Parse query string like Data
-		values, err := url.ParseQuery(data)
-		if err != nil {
-			return
-		}
-		mealType := values.Get("meal")
-		if mealType == "" {
-			return
-		}
-
-		notifyMutex.Lock()
-		defer notifyMutex.Unlock()
-
-		prefs := make(map[string]map[string]bool)
-		if fileBytes, err := os.ReadFile(notifyPrefsFile); err == nil {
-			json.Unmarshal(fileBytes, &prefs)
-		}
-
-		userPrefs := prefs[userID]
-		if userPrefs == nil {
-			userPrefs = make(map[string]bool)
-			prefs[userID] = userPrefs
-		}
-
-		// Toggle state
-		currentState := userPrefs[mealType]
-		userPrefs[mealType] = !currentState
-
-		if newBytes, err := json.MarshalIndent(prefs, "", "  "); err == nil {
-			os.WriteFile(notifyPrefsFile, newBytes, 0644)
-		}
-
-		mealNames := map[string]string{"breakfast": "早餐", "lunch": "午餐", "dinner": "晚餐"}
-		statusText := "已關閉"
-		if userPrefs[mealType] {
-			statusText = "已開啟"
-		}
-
-		replyMsg := fmt.Sprintf("✅ %s提醒%s！\n（你可以再次輸入「通知設定」來檢視目前狀態）", mealNames[mealType], statusText)
-		_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage(replyMsg)).Do()
 		return
 	}
 
