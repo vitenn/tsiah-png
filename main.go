@@ -34,6 +34,7 @@ type Restaurant struct {
 	GoogleURL string
 	Rating    float64
 	PhotoURL  string
+	Keyword   string // 新增：餐廳備註/關鍵字
 }
 
 var bot *linebot.Client
@@ -241,14 +242,18 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 
 	for _, l := range dbLines {
 		parts := strings.Split(strings.TrimSpace(l), "|")
-		// 新格式只需 8 個欄位：名稱|0|0|緯度|經度|Google網址|評分|圖片網址
+		// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址|關鍵字
 		if len(parts) >= 8 {
 			r, _ := strconv.ParseFloat(parts[6], 64) // 解析評分
-			extraInfoMap[parts[0]] = Restaurant{
+			res := Restaurant{
 				GoogleURL: parts[5],
 				Rating:    r,
 				PhotoURL:  parts[7],
 			}
+			if len(parts) >= 9 {
+				res.Keyword = parts[8] // 讀取關鍵字
+			}
+			extraInfoMap[parts[0]] = res
 		}
 	}
 
@@ -259,6 +264,7 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 			nearby[i].GoogleURL = ext.GoogleURL
 			nearby[i].Rating = ext.Rating
 			nearby[i].PhotoURL = ext.PhotoURL
+			nearby[i].Keyword = ext.Keyword
 		} else {
 			// 預設防呆圖片
 			nearby[i].PhotoURL = "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=500"
@@ -367,7 +373,30 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 func handleText(ctx context.Context, replyToken, userID, text string) {
 	// 防呆機制：如果使用者點了其他功能，就清空可能卡住的「跋桮」狀態
 	if text == "加入餐廳" || text == "食肆雷達" || text == "我的收藏" || text == "通知設定" || strings.Contains(text, "maps.app") {
+		// 這裡不直接 Delete，而是用字首判斷是否要覆蓋。如果他點了其他按鈕，才清空。
+		// 但如果是輸入網址，也要清空其他狀態。
 		userStates.Delete(userID)
+	}
+
+	// 檢查是否正在等待輸入關鍵字
+	if state, ok := userStates.Load(userID); ok {
+		stateStr := state.(string)
+		if strings.HasPrefix(stateStr, "waiting_for_keyword|") {
+			resName := strings.TrimPrefix(stateStr, "waiting_for_keyword|")
+
+			// 寫入資料庫
+			err := updateKeywordInDatabase(resName, text)
+			if err != nil {
+				log.Printf("更新關鍵字失敗: %v", err)
+				_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("儲存關鍵字時發生錯誤，請稍後再試。")).Do()
+			} else {
+				_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage(fmt.Sprintf("加入成功！已將「%s」的備註設為「%s」", resName, text))).Do()
+			}
+
+			// 完成後清空狀態
+			userStates.Delete(userID)
+			return
+		}
 	}
 
 	if text == "通知設定" {
@@ -531,8 +560,26 @@ func handleText(ctx context.Context, replyToken, userID, text string) {
 			return
 		}
 
-		replyMsg := fmt.Sprintf("🎉 成功捕獲情勒新目標！\n名稱：%s\n經緯度：(%f, %f)\n已完美匯入美食底蘊資料庫！", restaurant.Name, restaurant.Lat, restaurant.Lng)
-		_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage(replyMsg)).Do()
+		replyMsg := fmt.Sprintf("🎉 成功捕獲情勒新目標！\n名稱：%s\n經緯度：(%f, %f)\n已完美匯入美食底蘊資料庫！\n\n是否要為此餐廳加入關鍵字（備註）？", restaurant.Name, restaurant.Lat, restaurant.Lng)
+
+		reply := linebot.NewTextMessage(replyMsg)
+		reply.WithQuickReplies(linebot.NewQuickReplyItems(
+			linebot.NewQuickReplyButton(
+				"",
+				&linebot.PostbackAction{
+					Label: "是",
+					Data:  fmt.Sprintf("action=ask_keyword&resName=%s", url.QueryEscape(restaurant.Name)),
+				},
+			),
+			linebot.NewQuickReplyButton(
+				"",
+				&linebot.PostbackAction{
+					Label: "否",
+					Data:  "action=cancel_keyword",
+				},
+			),
+		))
+		_, _ = bot.ReplyMessage(replyToken, reply).Do()
 		return
 	}
 
@@ -669,10 +716,43 @@ func saveToDatabase(res Restaurant) error {
 		return err
 	}
 	defer f.Close()
-	// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址
-	record := fmt.Sprintf("%s|0|0|%f|%f|%s|%.1f|%s\n", res.Name, res.Lat, res.Lng, res.GoogleURL, res.Rating, res.PhotoURL)
+	// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址|關鍵字
+	record := fmt.Sprintf("%s|0|0|%f|%f|%s|%.1f|%s|\n", res.Name, res.Lat, res.Lng, res.GoogleURL, res.Rating, res.PhotoURL)
 	_, err = f.WriteString(record)
 	return err
+}
+
+func updateKeywordInDatabase(resName, keyword string) error {
+	input, err := os.ReadFile(dbPath)
+	if err != nil {
+		return err
+	}
+
+	lines := strings.Split(string(input), "\n")
+	found := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) > 0 && parts[0] == resName {
+			// 確保陣列長度至少有 9，不足則補齊
+			for len(parts) < 9 {
+				parts = append(parts, "")
+			}
+			parts[8] = keyword // 更新關鍵字
+			lines[i] = strings.Join(parts, "|")
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		return fmt.Errorf("找不到餐廳: %s", resName)
+	}
+
+	output := strings.Join(lines, "\n")
+	return os.WriteFile(dbPath, []byte(output), 0644)
 }
 
 func createRestaurantBubble(userID string, res Restaurant) *linebot.BubbleContainer {
@@ -700,6 +780,65 @@ func createRestaurantBubble(userID string, res Restaurant) *linebot.BubbleContai
 		Flex:   linebot.IntPtr(0),
 	})
 
+	// ⭐️ 將 Body 的內容先組裝在一個 slice 裡
+	bodyContents := []linebot.FlexComponent{
+		&linebot.TextComponent{
+			Type:   linebot.FlexComponentTypeText,
+			Text:   res.Name,
+			Weight: linebot.FlexTextWeightTypeBold,
+			Size:   linebot.FlexTextSizeTypeXl,
+		},
+		&linebot.BoxComponent{
+			Type:     linebot.FlexComponentTypeBox,
+			Layout:   linebot.FlexBoxLayoutTypeBaseline,
+			Margin:   linebot.FlexComponentMarginTypeMd,
+			Contents: stars, // 塞入生成的星星陣列
+		},
+	}
+
+	// 若有關鍵字，則加入一個標籤 (Tag)，獨立成為一個 Box
+	if res.Keyword != "" {
+		bodyContents = append(bodyContents, &linebot.BoxComponent{
+			Type:            linebot.FlexComponentTypeBox,
+			Layout:          linebot.FlexBoxLayoutTypeBaseline,
+			BackgroundColor: "#db4437",
+			CornerRadius:    "sm",
+			PaddingAll:      "2px",
+			PaddingStart:    "4px",
+			PaddingEnd:      "4px",
+			Margin:          linebot.FlexComponentMarginTypeMd,
+			Flex:            linebot.IntPtr(0),
+			Contents: []linebot.FlexComponent{
+				&linebot.TextComponent{
+					Type:   linebot.FlexComponentTypeText,
+					Text:   res.Keyword,
+					Size:   linebot.FlexTextSizeTypeXs,
+					Color:  "#ffffff",
+					Weight: linebot.FlexTextWeightTypeBold,
+					Align:  linebot.FlexComponentAlignTypeCenter,
+				},
+			},
+		})
+	}
+
+	// 最後加入距離與時間資訊
+	bodyContents = append(bodyContents, &linebot.BoxComponent{
+		Type:    linebot.FlexComponentTypeBox,
+		Layout:  linebot.FlexBoxLayoutTypeVertical,
+		Margin:  linebot.FlexComponentMarginTypeLg,
+		Spacing: linebot.FlexComponentSpacingTypeSm,
+		Contents: []linebot.FlexComponent{
+			&linebot.BoxComponent{
+				Type:    linebot.FlexComponentTypeBox,
+				Layout:  linebot.FlexBoxLayoutTypeBaseline,
+				Spacing: linebot.FlexComponentSpacingTypeSm,
+				Contents: []linebot.FlexComponent{
+					&linebot.TextComponent{Type: linebot.FlexComponentTypeText, Text: fmt.Sprintf("步行 %.0f m (約 %d 分鐘)", res.DistanceM, res.Minutes), Wrap: true, Color: "#666666", Size: linebot.FlexTextSizeTypeSm, Flex: linebot.IntPtr(5)},
+				},
+			},
+		},
+	})
+
 	// 2. 避免空網址導致點擊崩潰
 	actionURI := res.GoogleURL
 	if actionURI == "" {
@@ -724,39 +863,9 @@ func createRestaurantBubble(userID string, res Restaurant) *linebot.BubbleContai
 			Action:      linebot.NewURIAction("view image", actionURI),
 		},
 		Body: &linebot.BoxComponent{
-			Type:   linebot.FlexComponentTypeBox,
-			Layout: linebot.FlexBoxLayoutTypeVertical,
-			Contents: []linebot.FlexComponent{
-				&linebot.TextComponent{
-					Type:   linebot.FlexComponentTypeText,
-					Text:   res.Name,
-					Weight: linebot.FlexTextWeightTypeBold,
-					Size:   linebot.FlexTextSizeTypeXl,
-				},
-				&linebot.BoxComponent{
-					Type:     linebot.FlexComponentTypeBox,
-					Layout:   linebot.FlexBoxLayoutTypeBaseline,
-					Margin:   linebot.FlexComponentMarginTypeMd,
-					Contents: stars, // 塞入剛剛生成的星星陣列
-				},
-				&linebot.BoxComponent{
-					Type:    linebot.FlexComponentTypeBox,
-					Layout:  linebot.FlexBoxLayoutTypeVertical,
-					Margin:  linebot.FlexComponentMarginTypeLg,
-					Spacing: linebot.FlexComponentSpacingTypeSm,
-					Contents: []linebot.FlexComponent{
-						&linebot.BoxComponent{
-							Type:    linebot.FlexComponentTypeBox,
-							Layout:  linebot.FlexBoxLayoutTypeBaseline,
-							Spacing: linebot.FlexComponentSpacingTypeSm,
-							Contents: []linebot.FlexComponent{
-								&linebot.TextComponent{Type: linebot.FlexComponentTypeText, Text: "距離", Color: "#aaaaaa", Size: linebot.FlexTextSizeTypeSm, Flex: linebot.IntPtr(2)},
-								&linebot.TextComponent{Type: linebot.FlexComponentTypeText, Text: fmt.Sprintf("%.0f m (約 %d 分鐘)", res.DistanceM, res.Minutes), Wrap: true, Color: "#666666", Size: linebot.FlexTextSizeTypeSm, Flex: linebot.IntPtr(5)},
-							},
-						},
-					},
-				},
-			},
+			Type:     linebot.FlexComponentTypeBox,
+			Layout:   linebot.FlexBoxLayoutTypeVertical,
+			Contents: bodyContents, // 使用上面組裝好的 slice
 		},
 		Footer: &linebot.BoxComponent{
 			Type:    linebot.FlexComponentTypeBox,
@@ -776,6 +885,40 @@ func createRestaurantBubble(userID string, res Restaurant) *linebot.BubbleContai
 }
 
 func handlePostback(ctx context.Context, replyToken, userID, data string) {
+	if strings.HasPrefix(data, "action=ask_keyword") {
+		// 解析 resName
+		values, err := url.ParseQuery(data)
+		if err != nil {
+			return
+		}
+		resName := values.Get("resName")
+		if resName == "" {
+			return
+		}
+
+		userStates.Store(userID, "waiting_for_keyword|"+resName)
+
+		reply := linebot.NewTextMessage(fmt.Sprintf("請輸入你要為「%s」加入的關鍵字：", resName))
+		reply.WithQuickReplies(linebot.NewQuickReplyItems(
+			linebot.NewQuickReplyButton(
+				"",
+				&linebot.PostbackAction{
+					Label:       "點我開啟鍵盤",
+					Data:        "action=open_keyboard",
+					InputOption: linebot.InputOptionOpenKeyboard,
+				},
+			),
+		))
+		_, _ = bot.ReplyMessage(replyToken, reply).Do()
+		return
+	}
+
+	if data == "action=cancel_keyword" {
+		userStates.Delete(userID)
+		_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("了解，不加入備註。")).Do()
+		return
+	}
+
 	if strings.HasPrefix(data, "action=toggle_notify") {
 		// Parse query string like Data
 		values, err := url.ParseQuery(data)
@@ -851,7 +994,7 @@ func collectionWebHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		parts := strings.Split(line, "|")
-		// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址
+		// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址|關鍵字
 		if len(parts) >= 5 {
 			name := parts[0]
 			lat := parts[3]
