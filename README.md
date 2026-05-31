@@ -1,6 +1,6 @@
 # LINE Bot Project: 飽聲大帝
 
-A vibe coding final project for the course Computer Programming II.  
+A vibe coding final project for the course Computer Programming II (2026 Spring Semester).  
 This project uses **Go** and **C++** as main programming languages. 
 
 ## I. Features
