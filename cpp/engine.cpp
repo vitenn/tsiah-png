@@ -66,13 +66,15 @@ bool load_restaurants_from_file(const char* filename) {
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 3) return 1;
+    // 預期三個參數：緯度、經度、用戶餐廳資料庫檔名
+    if (argc < 4) return 1;
 
     double user_lat = std::atof(argv[1]);
     double user_lng = std::atof(argv[2]);
+    const char* user_db_filename = argv[3]; // 新增：接收用戶的資料庫檔名
 
     // 💡 1. 優先從硬碟檔案載入動態數據
-    if (!load_restaurants_from_file("restaurants.txt") || total_restaurants == 0) {
+    if (!load_restaurants_from_file(user_db_filename) || total_restaurants == 0) {
         // Fallback 防禦機制：如果檔案讀不到，硬編碼塞兩家師大基礎店，確保 Demo 不會開天窗
         std::strncpy(my_map[0].name, "師大本部超大豬排飯", 99);
         my_map[0].latitude = 25.0258; my_map[0].longitude = 121.5273;
