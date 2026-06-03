@@ -42,8 +42,11 @@ var sessions sync.Map     // map[userID]([]Restaurant)
 var userStates sync.Map   // map[userID]string，用來記錄使用者的上下文狀態
 var dynamicBaseURL string // 自動記錄目前的 ngrok 網址
 
-// 💡 定義 C++ 核心與 Go 共享的純文字資料庫路徑
+// 💡 定義 C++ 核心與 Go 共享的純文字資料庫路徑（已棄用，改為用戶隔離模式）
 const dbPath = "restaurants.txt"
+
+// 🔐 用戶隔離相關的全局變數
+var userDBMutex sync.Map // map[userID]*sync.Mutex - 每個用戶的文件互斥鎖
 
 var dineMutex sync.Mutex
 
@@ -52,6 +55,73 @@ const dineCountsFile = "dine_counts.json"
 var notifyMutex sync.Mutex
 
 const notifyPrefsFile = "notify_prefs.json"
+
+// 🔐 =========================
+// 用戶隔離相關的辅助函數
+// =========================
+
+// getRestaurantDBPath 根據 userID 生成餐廳數據庫文件路徑
+func getRestaurantDBPath(userID string) string {
+	return fmt.Sprintf("restaurant_%s.txt", userID)
+}
+
+// getUserMutex 獲取或創建該用戶的互斥鎖
+func getUserMutex(userID string) *sync.Mutex {
+	val, _ := userDBMutex.LoadOrStore(userID, &sync.Mutex{})
+	return val.(*sync.Mutex)
+}
+
+// readUserRestaurants 讀取該用戶的所有餐廳並解析為 Restaurant 結構
+func readUserRestaurants(userID string) ([]Restaurant, error) {
+	mutex := getUserMutex(userID)
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	dbPath := getRestaurantDBPath(userID)
+	input, err := os.ReadFile(dbPath)
+	if err != nil {
+		// 文件不存在時返回空列表（而非錯誤），因為新用戶還沒添加過餐廳
+		if os.IsNotExist(err) {
+			return []Restaurant{}, nil
+		}
+		return nil, err
+	}
+
+	var result []Restaurant
+	dbLines := strings.Split(string(input), "\n")
+	extraInfoMap := make(map[string]Restaurant)
+
+	for _, l := range dbLines {
+		parts := strings.Split(strings.TrimSpace(l), "|")
+		// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址|關鍵字
+		if len(parts) >= 5 {
+			name := parts[0]
+			latF, _ := strconv.ParseFloat(parts[3], 64)
+			lngF, _ := strconv.ParseFloat(parts[4], 64)
+
+			res := Restaurant{Name: name, Lat: latF, Lng: lngF}
+
+			if len(parts) >= 6 && parts[5] != "" {
+				res.GoogleURL = parts[5]
+			}
+			if len(parts) >= 7 {
+				r, _ := strconv.ParseFloat(parts[6], 64)
+				res.Rating = r
+			}
+			if len(parts) >= 8 && parts[7] != "" {
+				res.PhotoURL = parts[7]
+			}
+			if len(parts) >= 9 && parts[8] != "" {
+				res.Keyword = parts[8]
+			}
+
+			extraInfoMap[name] = res
+			result = append(result, res)
+		}
+	}
+
+	return result, nil
+}
 
 func main() {
 	token := os.Getenv("LINE_CHANNEL_ACCESS_TOKEN")
@@ -199,7 +269,8 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 	// 🌟 1. 執行 C++ 核心程式，計算附近餐廳
 	latStr := fmt.Sprintf("%f", msg.Latitude)
 	lngStr := fmt.Sprintf("%f", msg.Longitude)
-	cmd := exec.CommandContext(ctx, "./engine", latStr, lngStr)
+	userDBPath := getRestaurantDBPath(userID) // 取得用戶特定的資料庫檔名
+	cmd := exec.CommandContext(ctx, "./engine", latStr, lngStr, userDBPath)
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -235,26 +306,11 @@ func handleLocation(ctx context.Context, replyToken, userID string, msg *linebot
 		}
 	}
 
-	// 🌟 3. 讀取本機擴充資料庫，建立快速查詢 Map
-	dbBytes, _ := os.ReadFile(dbPath) // 讀取本機資料庫檔案
-	dbLines := strings.Split(string(dbBytes), "\n")
+	// 🌟 3. 讀取用戶個人的擴充資料庫
+	userRestaurants, _ := readUserRestaurants(userID)
 	extraInfoMap := make(map[string]Restaurant)
-
-	for _, l := range dbLines {
-		parts := strings.Split(strings.TrimSpace(l), "|")
-		// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址|關鍵字
-		if len(parts) >= 8 {
-			r, _ := strconv.ParseFloat(parts[6], 64) // 解析評分
-			res := Restaurant{
-				GoogleURL: parts[5],
-				Rating:    r,
-				PhotoURL:  parts[7],
-			}
-			if len(parts) >= 9 {
-				res.Keyword = parts[8] // 讀取關鍵字
-			}
-			extraInfoMap[parts[0]] = res
-		}
+	for _, res := range userRestaurants {
+		extraInfoMap[res.Name] = res
 	}
 
 	// 🌟 4. 合併 C++ 資料與擴充資料庫
@@ -432,7 +488,7 @@ func handleText(ctx context.Context, replyToken, userID, text string) {
 			resName := strings.TrimPrefix(stateStr, "waiting_for_keyword|")
 
 			// 寫入資料庫
-			err := updateKeywordInDatabase(resName, text)
+			err := updateKeywordInDatabase(userID, resName, text)
 			if err != nil {
 				log.Printf("更新關鍵字失敗: %v", err)
 				_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("儲存關鍵字時發生錯誤，請稍後再試。")).Do()
@@ -600,7 +656,7 @@ func handleText(ctx context.Context, replyToken, userID, text string) {
 		}
 
 		// 2. 🗄️ 這裡呼叫你們的資料庫寫入邏輯
-		err = saveToDatabase(restaurant)
+		err = saveToDatabase(userID, restaurant)
 		if err != nil {
 			log.Printf("寫入資料庫失敗: %v", err)
 			_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("解析成功，但存入美食小金庫時發生錯誤...")).Do()
@@ -757,7 +813,12 @@ func parseGoogleMaps(mapURL string) (Restaurant, error) {
 }
 
 // 寫入檔案時，將新欄位用 `|` 串接在後面，C++ 引擎讀取前 5 個欄位不會受影響
-func saveToDatabase(res Restaurant) error {
+func saveToDatabase(userID string, res Restaurant) error {
+	mutex := getUserMutex(userID)
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	dbPath := getRestaurantDBPath(userID)
 	f, err := os.OpenFile(dbPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
@@ -769,7 +830,12 @@ func saveToDatabase(res Restaurant) error {
 	return err
 }
 
-func updateKeywordInDatabase(resName, keyword string) error {
+func updateKeywordInDatabase(userID, resName, keyword string) error {
+	mutex := getUserMutex(userID)
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	dbPath := getRestaurantDBPath(userID)
 	input, err := os.ReadFile(dbPath)
 	if err != nil {
 		return err
@@ -802,7 +868,12 @@ func updateKeywordInDatabase(resName, keyword string) error {
 	return os.WriteFile(dbPath, []byte(output), 0644)
 }
 
-func deleteRestaurantFromDatabase(resName string) error {
+func deleteRestaurantFromDatabase(userID, resName string) error {
+	mutex := getUserMutex(userID)
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	dbPath := getRestaurantDBPath(userID)
 	input, err := os.ReadFile(dbPath)
 	if err != nil {
 		return err
@@ -1063,7 +1134,7 @@ func handlePostback(ctx context.Context, replyToken, userID, data string) {
 			return
 		}
 
-		err = deleteRestaurantFromDatabase(resName)
+		err = deleteRestaurantFromDatabase(userID, resName)
 		if err != nil {
 			log.Printf("刪除餐廳失敗: %v", err)
 			_, _ = bot.ReplyMessage(replyToken, linebot.NewTextMessage("刪除失敗，請稍後再試。")).Do()
@@ -1121,40 +1192,32 @@ func handlePostback(ctx context.Context, replyToken, userID, data string) {
 }
 
 func collectionWebHandler(w http.ResponseWriter, r *http.Request) {
-	// 1. 讀取 restaurants.txt 內的所有餐廳
-	input, err := os.ReadFile(dbPath)
+	// 提取 userId 參數
+	userId := r.URL.Query().Get("userId")
+	if userId == "" {
+		http.Error(w, "缺少 userId 參數", http.StatusBadRequest)
+		return
+	}
+
+	// 讀取該用戶的個人餐廳資料庫
+	userRestaurants, err := readUserRestaurants(userId)
 	if err != nil {
 		http.Error(w, "無法讀取小金庫", http.StatusInternalServerError)
 		return
 	}
 
-	lines := strings.Split(string(input), "\n")
-
-	// 2. 建立一串給前端 JavaScript 讀取的座標陣列字串
+	// 建立一串給前端 JavaScript 讀取的座標陣列字串
 	var markersData []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		// 格式：名稱|0|0|緯度|經度|Google網址|評分|圖片網址|關鍵字
-		if len(parts) >= 5 {
-			name := parts[0]
-			lat := parts[3]
-			lng := parts[4]
-			// Escape quotes in name
-			escapedName := strings.ReplaceAll(name, `"`, `\"`)
+	for _, res := range userRestaurants {
+		// Escape quotes in name
+		escapedName := strings.ReplaceAll(res.Name, `"`, `\"`)
 
-			var googleURL string
-			if len(parts) >= 6 && parts[5] != "" {
-				googleURL = parts[5]
-			} else {
-				googleURL = fmt.Sprintf("https://www.google.com/maps/search/?api=1&query=%s,%s", lat, lng)
-			}
-
-			markersData = append(markersData, fmt.Sprintf(`{"name": "%s", "lat": %s, "lng": %s, "googleUrl": "%s"}`, escapedName, lat, lng, googleURL))
+		googleURL := res.GoogleURL
+		if googleURL == "" {
+			googleURL = fmt.Sprintf("https://www.google.com/maps/search/?api=1&query=%f,%f", res.Lat, res.Lng)
 		}
+
+		markersData = append(markersData, fmt.Sprintf(`{"name": "%s", "lat": %f, "lng": %f, "googleUrl": "%s"}`, escapedName, res.Lat, res.Lng, googleURL))
 	}
 	jsArray := "[" + strings.Join(markersData, ",") + "]"
 
