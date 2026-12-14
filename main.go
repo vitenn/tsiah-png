@@ -3,13 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math/rand"
 	"net/http"
@@ -201,42 +197,10 @@ func webhookHandler(w http.ResponseWriter, r *http.Request) {
 		dynamicBaseURL = "https://" + r.Host
 	}
 
-	// 暫時性偵錯：記錄簽章與 request body 摘要，然後恢復 body 給 ParseRequest 使用
-	sig := r.Header.Get("X-Line-Signature")
-	bodyBytes, err := io.ReadAll(r.Body)
-	if err != nil {
-		log.Printf("read body error: %v", err)
-	} else {
-		bstr := string(bodyBytes)
-		if len(bstr) > 1000 {
-			bstr = bstr[:1000] + "...(truncated)"
-		}
-		log.Printf("X-Line-Signature=%s, body=%s", sig, bstr)
-		if os.Getenv("DEBUG_DUMP_BODY") == "1" {
-			if writeErr := os.WriteFile("body.json", bodyBytes, 0644); writeErr != nil {
-				log.Printf("write body.json error: %v", writeErr)
-			} else {
-				log.Printf("wrote debug body to body.json")
-			}
-			if writeErr := os.WriteFile("body.sig", []byte(sig), 0644); writeErr != nil {
-				log.Printf("write body.sig error: %v", writeErr)
-			}
-			secret := os.Getenv("LINE_CHANNEL_SECRET")
-			if secret != "" {
-				h := hmac.New(sha256.New, []byte(secret))
-				h.Write(bodyBytes)
-				expected := base64.StdEncoding.EncodeToString(h.Sum(nil))
-				log.Printf("expected signature=%s", expected)
-			}
-		}
-	}
-	// restore body for ParseRequest
-	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
 	events, err := bot.ParseRequest(r)
 	if err != nil {
 		if err == linebot.ErrInvalidSignature {
-			log.Printf("ParseRequest error: %v, signature=%s", err, sig)
+			log.Printf("ParseRequest error: %v", err)
 			http.Error(w, "Invalid signature", http.StatusBadRequest)
 			return
 		}
